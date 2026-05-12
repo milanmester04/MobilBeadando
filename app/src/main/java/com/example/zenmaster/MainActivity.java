@@ -8,6 +8,7 @@ import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.speech.tts.TextToSpeech;
 import android.view.View;
 import android.widget.Button;
 import android.widget.Chronometer;
@@ -18,6 +19,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import java.util.Locale;
 
 public class MainActivity extends AppCompatActivity implements SensorEventListener {
 
@@ -34,6 +36,7 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     // Adatbázis és állapot
     private DatabaseHelper dbHelper;
     private boolean isZenModeActive = false;
+    private TextToSpeech tts;
 
     // Érzékenység
     private final float MOVEMENT_THRESHOLD = 0.5f;
@@ -51,6 +54,13 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         customMenuIcon = findViewById(R.id.customMenuIcon); // Az új menü ikonunk!
 
         dbHelper = new DatabaseHelper(this);
+
+        // TTS inicializálása
+        tts = new TextToSpeech(this, status -> {
+            if (status != TextToSpeech.ERROR) {
+                tts.setLanguage(new Locale("hu", "HU"));
+            }
+        });
 
         // Szenzor inicializálása (LINEAR_ACCELERATION = gravitáció nélkül!)
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
@@ -109,12 +119,20 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         statusText.setText("Fókuszálás folyamatban...");
         startStopButton.setText("STOP ÉS MENTÉS");
 
+        // TTS bemondás
+        if (tts != null) {
+            tts.speak("Zen mód elindítva", TextToSpeech.QUEUE_FLUSH, null, null);
+        }
+
         // Stopper nullázása és indítása
         zenTimer.setBase(SystemClock.elapsedRealtime());
         zenTimer.start();
     }
 
     private void stopZenMode(boolean isSuccess) {
+        if (!isZenModeActive && isSuccess) return; // Ha már nem aktív, ne állítsuk le újra kézzel
+
+        boolean wasActive = isZenModeActive;
         isZenModeActive = false;
         zenTimer.stop();
         startStopButton.setText("START ZEN MODE");
@@ -123,43 +141,58 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         long elapsedMillis = SystemClock.elapsedRealtime() - zenTimer.getBase();
         long seconds = elapsedMillis / 1000;
 
+        String speechMessage = "";
+
         if (seconds > 0) {
-            // Adatbázisba mentés (A státusszal együtt!)
+            // Adatbázisba mentés
             dbHelper.insertSession(seconds, isSuccess);
 
             if (isSuccess) {
+                speechMessage = "Szép munka! " + seconds + " másodperc elmentve.";
                 statusText.setText("Szép munka! " + seconds + " mp elmentve.");
                 Toast.makeText(this, "Sikeres fókusz mentve!", Toast.LENGTH_SHORT).show();
             } else {
+                speechMessage = "Fókusz megszakítva! " + seconds + " másodperc elmentve.";
                 statusText.setText("Fókusz megszakítva! " + seconds + " mp elmentve.");
                 Toast.makeText(this, "Megszakítás mentve!", Toast.LENGTH_SHORT).show();
             }
         } else {
-            statusText.setText("Túl rövid volt a fókusz.");
+            speechMessage = "Túl rövid volt a fókusz.";
+            statusText.setText(speechMessage);
+        }
+
+        // TTS bemondás - QUEUE_ADD, hogy a failZenMode "megszakadt" üzenete után jöjjön
+        if (tts != null && wasActive) {
+            tts.speak(speechMessage, TextToSpeech.QUEUE_ADD, null, null);
         }
 
 
-        //3 másodperc várakozás, majd alaphelyzetbe állítás ---
+        // 3 másodperc várakozás, majd alaphelyzetbe állítás ---
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-            // Csak akkor állítjuk vissza, ha közben nem nyomott rá újra a START-ra
             if (!isZenModeActive) {
-                zenTimer.setBase(SystemClock.elapsedRealtime()); // Belső számláló nullázása
-                zenTimer.setText("00:00"); // Kijelző KIKÉNYSZERÍTETT nullázása!
-                mainLayout.setBackgroundColor(Color.parseColor("#2C3E50")); // Eredeti sötétkék háttér
-                statusText.setText("Tedd le a telefont vízszintesen!"); // Eredeti szöveg
+                zenTimer.setBase(SystemClock.elapsedRealtime());
+                zenTimer.setText("00:00");
+                mainLayout.setBackgroundColor(Color.parseColor("#2C3E50"));
+                statusText.setText("Tedd le a telefont vízszintesen!");
             }
-        }, 3000); // 3000 milliszekundum = 3 másodperc
+        }, 3000);
     }
 
     private void failZenMode() {
-        stopZenMode(false); // false = sikertelen mentés
-        mainLayout.setBackgroundColor(Color.parseColor("#C0392B")); // Piros háttér
+        if (!isZenModeActive) return;
 
-        //Rezgés indítása (500 milliszekundum) ---
+        // TTS "Megszakadt" bemondása azonnal (flush)
+        if (tts != null) {
+            tts.speak("Zen mód megszakadt.", TextToSpeech.QUEUE_FLUSH, null, null);
+        }
+
+        mainLayout.setBackgroundColor(Color.parseColor("#C0392B")); // Piros háttér
+        stopZenMode(false); // Ez hozzáadja a többi infót a beszéd-sorhoz
+
+        // Rezgés
         android.os.Vibrator v = (android.os.Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-        // Ellenőrizzük, hogy a telefonban van-e egyáltalán rezgőmotor
         if (v != null && v.hasVibrator()) {
-            v.vibrate(500); // 500 ms = fél másodperc
+            v.vibrate(500);
         }
     }
 
@@ -171,7 +204,6 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             float y = event.values[1];
             float z = event.values[2];
 
-            // Tiszta elmozdulás kiszámítása
             double movement = Math.sqrt(x * x + y * y + z * z);
 
             if (movement > MOVEMENT_THRESHOLD) {
@@ -196,9 +228,17 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     protected void onPause() {
         super.onPause();
         sensorManager.unregisterListener(this);
-        // Ha tálcára teszi az appot, megszakítjuk a fókuszt
         if (isZenModeActive) {
             failZenMode();
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (tts != null) {
+            tts.stop();
+            tts.shutdown();
+        }
+        super.onDestroy();
     }
 }
